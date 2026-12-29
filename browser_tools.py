@@ -1,135 +1,83 @@
-import asyncio
-import os
-from playwright.async_api import async_playwright
-from dotenv import load_dotenv
+"""Read static text and link destinations from explicitly permitted HTTPS pages."""
 
-# Load environment variables
-load_dotenv()
+import os
+from urllib.parse import urldefrag, urlsplit
+
+from playwright.async_api import async_playwright
+
+
+def allowed(url, host=None):
+    try:
+        parsed = urlsplit(url)
+        allowed_hosts = {
+            h.strip().lower() for h in os.getenv("SCRAPER_HOSTS", "").split(",") if h.strip()
+        }
+        return bool(
+            parsed.scheme == "https"
+            and parsed.hostname in allowed_hosts
+            and parsed.netloc.lower() == parsed.hostname
+            and (host is None or parsed.hostname == host)
+            and not any(c.isspace() or c == chr(92) for c in url)
+        )
+    except ValueError:
+        return False
+
 
 class BrowserManager:
-    def __init__(self, headless=True):
-        self.playwright = None
-        self.browser = None
-        self.context = None
-        self.page = None
-        self.headless = headless
+    async def __aenter__(self):
+        self.driver = await async_playwright().start()
+        try:
+            self.browser = await self.driver.chromium.launch(
+                headless=True, executable_path=os.getenv("CHROMIUM_PATH") or None
+            )
+            self.page = await self.browser.new_page(
+                java_script_enabled=False,
+                service_workers="block",
+                accept_downloads=False,
+            )
+            await self.page.context.route("**/*", self._route)
+            return self
+        except BaseException:
+            await self.driver.stop()
+            raise
 
-    async def start(self):
-        self.playwright = await async_playwright().start()
-        # Use Microsoft Edge as requested by the user
-        self.browser = await self.playwright.chromium.launch(
-            headless=self.headless,
-            channel="msedge"
-        )
-        self.context = await self.browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36 Edg/119.0.0.0"
-        )
-        self.page = await self.context.new_page()
-
-    async def stop(self):
-        if self.browser:
+    async def __aexit__(self, *args):
+        try:
             await self.browser.close()
-        if self.playwright:
-            await self.playwright.stop()
+        finally:
+            await self.driver.stop()
 
-    async def navigate(self, url):
-        # Increased timeout to 60s and switched to "load" for better reliability on heavy sites
-        try:
-            await self.page.goto(url, wait_until="load", timeout=60000)
-        except Exception as e:
-            print(f"Navigation warning (non-fatal): {str(e)}")
-            # Even if it timeouts, we still want to try and process what we have
+    async def _route(self, route):
+        req = route.request
+        if (
+            req.method != "GET"
+            or req.resource_type != "document"
+            or req.frame != self.page.main_frame
+            or not allowed(req.url, self.host)
+        ):
+            return await route.abort()
+        response = await route.fetch(max_redirects=0, timeout=12000)
+        if response.status != 200 or "text/html" not in response.headers.get("content-type", ""):
+            return await route.abort()
+        await route.fulfill(response=response)
 
-    async def get_page_content(self):
-        """Returns the simplified DOM structure for the LLM to process."""
-        return await self.page.content()
+    async def read(self, url):
+        if not allowed(url):
+            raise ValueError("URL outside configured hosts")
+        self.host = urlsplit(url).hostname
+        await self.page.goto(url, wait_until="domcontentloaded", timeout=15000)
+        return await self.snapshot(url)
 
-    async def take_screenshot(self, name="screenshot.png"):
-        await self.page.screenshot(path=name)
-
-    async def _safe_evaluate(self, script, retries=3):
-        for i in range(retries):
-            try:
-                return await self.page.evaluate(script)
-            except Exception as e:
-                if "Execution context was destroyed" in str(e) or "Target closed" in str(e):
-                    if i < retries - 1:
-                        await asyncio.sleep(2) # Wait for navigation/load
-                        continue
-                raise e
-
-    async def execute_script(self, script, snapshot=None):
-        """Executes a generated script with built-in null-safety and error reporting."""
-        import json
-        
-        # Inject the snapshot if provided, so the AI can use 'visible_elements' if it wants
-        injection = ""
-        if snapshot:
-            snapshot_json = json.dumps(snapshot)
-            injection = f"window.visible_elements = {snapshot_json};"
-
-        wrapped_script = f"""
-        async () => {{
-            try {{
-                {injection}
-                
-                // Inject a helper to make interactions safer
-                const safeClick = (sel) => {{
-                    const el = typeof sel === 'string' ? document.querySelector(sel) : sel;
-                    if (!el) return {{ "error": "Element not found for selector: " + sel }};
-                    el.click();
-                    return {{ "success": true }};
-                }};
-                
-                {script}
-                
-            }} catch (e) {{
-                return {{ "error": e.message }};
-            }}
-        }}
-        """
-        try:
-            result = await self.page.evaluate(wrapped_script)
-            if isinstance(result, dict) and "error" in result:
-                return {"success": False, "error": result["error"]}
-            return {"success": True, "result": result}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-
-    async def get_dom_snapshot(self):
-        """
-        Captures a snapshot of the DOM including visibility and important attributes.
-        """
-        snapshot_script = """
-        () => {
-            const elements = document.querySelectorAll('a, button, input, h1, h2, h3, p, span, div[role="button"], textarea, form, section');
-            return Array.from(elements).map(el => {
-                const rect = el.getBoundingClientRect();
-                return {
-                    tag: el.tagName.toLowerCase(),
-                    text: el.innerText.trim(),
-                    id: el.id,
-                    name: el.getAttribute('name') || "",
-                    title: el.getAttribute('title') || "",
-                    role: el.getAttribute('role') || "",
-                    classes: el.className || "",
-                    label: el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || "",
-                    value: el.value || "",
-                    isVisible: rect.width > 0 && rect.height > 0,
-                    placeholder: el.placeholder || ""
-                };
-            }).filter(el => el.isVisible && (el.text || el.placeholder || el.name || el.label || el.value || el.title || el.id));
-        }
-        """
-        return await self._safe_evaluate(snapshot_script)
-
-if __name__ == "__main__":
-    async def test():
-        bm = BrowserManager(headless=False)
-        await bm.start()
-        await bm.navigate("https://www.google.com")
-        snapshot = await bm.get_dom_snapshot()
-        print(f"Captured {len(snapshot)} elements")
-        await bm.stop()
-    
-    asyncio.run(test())
+    async def snapshot(self, url):
+        # Fixed selectors. Only bounded visible text goes to the planner.
+        text = (await self.page.locator("body").inner_text(timeout=3000))[:12000]
+        anchors = await self.page.locator("a[href]").evaluate_all(
+            "nodes => nodes.slice(0,80).map(a=>[a.innerText.slice(0,120),a.href])"
+        )
+        host = urlsplit(url).hostname
+        links = [
+            {"label": label, "url": urldefrag(link)[0]}
+            for label, link in anchors
+            if label and allowed(link, host)
+        ]
+        return {"text": text, "links": links}

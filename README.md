@@ -1,51 +1,39 @@
-# Agentic Scraper - Backend
+# Agentic Scraper Backend
 
-This is the backend for the **Agentic Web Scraper**, an autonomous AI-powered tool designed to navigate websites and extract specific information based on high-level goals.
+This local FastAPI service extracts a short quotation from a permitted public web page. A planner can quote visible text, follow an indexed link on the same host or stop. The browser runs fixed code. It never evaluates script text returned by a model.
 
-## 🚀 Features
+## Run the tests
 
-- **Autonomous Agent**: Powered by Google Gemini to reason about webpage structures and determine next actions.
-- **FastAPI Core**: High-performance asynchronous API for job management.
-- **Background Processing**: Handles long-running scraping tasks without blocking the API.
-- **Browser Automation**: Integration with Playwright for reliable web interaction.
-- **Real-time Status**: Track agent thoughts, actions, and results step-by-step.
+Use Python 3.12 in the project root. The browser test reads two local HTML fixtures. It needs Chromium and no provider key.
 
-## 🛠️ Tech Stack
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m playwright install chromium
+RUN_BROWSER_TEST=1 python -m pytest -q
+```
 
-- **Framework**: FastAPI
-- **AI Model**: Google Gemini (via LangChain or Direct API)
-- **Automation**: Playwright
-- **Language**: Python 3.9+
+On PowerShell, set `$env:RUN_BROWSER_TEST="1"` before running pytest. For an existing compatible Chromium binary set `CHROMIUM_PATH` to its absolute path.
 
-## ⚙️ Setup & Installation
+## Run a live extraction
 
-1. **Clone the repository**
-2. **Create a virtual environment**:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate  # On Windows: venv\Scripts\activate
-   ```
-3. **Install dependencies**:
-   ```bash
-   pip install -r requirements.txt
-   ```
-4. **Environment Variables**:
-   Create a `.env` file in the root directory (refer to `.env.example`):
-   ```env
-   GEMINI_API_KEY=your_api_key_here
-   ```
-5. **Run the server**:
-   ```bash
-   python main.py
-   ```
+Copy `.env.example` to `.env`. Set `GEMINI_API_KEY` and a JSON-capable `GEMINI_MODEL` available in your account. Set a private random `SCRAPER_TOKEN` for the local API. `SCRAPER_HOSTS` lists exact, comma-separated hosts that you control or have permission to read. Use the sample host only for an authorized, low-volume check. Content is sent to the provider and may incur charges.
 
-## 📡 API Endpoints
+```bash
+uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
+```
 
-- `POST /scrape`: Launch a new scraping job.
-- `GET /status/{job_id}`: Get detailed progress of a specific job.
-- `GET /jobs`: List all active/completed jobs.
-- `DELETE /jobs`: Clear job history.
+In another terminal in the same environment, use the bundled client.
 
-## 📄 License
+```bash
+python poll_job.py --url https://example.com/ --goal "Quote the heading"
+```
 
-MIT
+The client submits `POST /scrape`, receives HTTP 202 with a job ID and polls `GET /status/{job_id}`. For an existing job, pass its ID to `python poll_job.py`. Every route requires the `X-API-Key` header. `GET /jobs` lists recent work. `DELETE /jobs/{job_id}` and `DELETE /jobs` reject active jobs.
+
+## Controls and limits
+
+Each job is limited to five page selections and a 90-second cancellation deadline. A repeated URL or unmatched quote fails the job. Two jobs can be active. The single worker retains at most 100 jobs in memory.
+
+Only direct HTTPS HTML pages on the configured host are supported. Redirects, JavaScript-driven sites, forms, sign-ins and cross-host links are outside this implementation. Snapshots include up to 12,000 text characters and the first 80 anchors before filtering. A verbatim quote can still be irrelevant. Host filtering alone cannot isolate a network. Use a restricted egress environment, a dedicated browser and a durable queue before any shared deployment.
