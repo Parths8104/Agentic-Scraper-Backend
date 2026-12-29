@@ -1,114 +1,98 @@
+"""Local, single-worker job API."""
+
 import asyncio
-import sys
+import os
+from secrets import compare_digest
+from uuid import uuid4
 
-# Windows requires ProactorEventLoop for Playwright subprocess spawning
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
 
-from fastapi import FastAPI, BackgroundTasks, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-import uuid
-from typing import Dict, Optional
 from agent import ScrapingAgent
+from browser_tools import allowed
 
-app = FastAPI(title="Agentic Web Scraper API")
 
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"], # In production, replace with your frontend URL
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+def authorize(x_api_key: str | None = Header(None)):
+    token = os.getenv("SCRAPER_TOKEN")
+    if not token or not compare_digest(token.encode(), (x_api_key or "").encode()):
+        raise HTTPException(401, "Set the server token and send X-API-Key")
 
-# In-memory storage for jobs
-# In a production app, this would be a database/Redis
-jobs: Dict[str, Dict] = {}
+
+app = FastAPI(title="Page extraction", dependencies=[Depends(authorize)])
+jobs = {}
+ACTIVE = {"PENDING", "RUNNING"}
+
 
 class ScrapeRequest(BaseModel):
-    url: str
-    goal: str
+    model_config = ConfigDict(str_strip_whitespace=True)
+    url: str = Field(min_length=1, max_length=2048)
+    goal: str = Field(min_length=1, max_length=1000)
 
-class ScrapeResponse(BaseModel):
-    job_id: str
-    status: str
 
-async def run_agent_job(job_id: str, url: str, goal: str):
-    jobs[job_id]["status"] = "RUNNING"
-    jobs[job_id]["steps"] = [
-        {
-            "thought": "Initializing agent and browser...",
-            "code": None,
-            "success": True,
-            "result": "Browser starting..."
-        }
-    ]
-    
-    async def track_step(step_data):
-        jobs[job_id]["steps"].append(step_data)
-        jobs[job_id]["thought"] = step_data.get("thought") # For backward compat
-        
-    agent = ScrapingAgent(goal=goal, url=url, on_step=track_step)
-    
-    # Simple monkey-patch to capture final thought when DONE
-    original_get_action = agent.get_action_from_gemini
-    async def get_action_with_tracking(snapshot):
-        action = await original_get_action(snapshot)
-        jobs[job_id]["thought"] = action.get("thought")
-        return action
-    
-    agent.get_action_from_gemini = get_action_with_tracking
-    
+async def run_agent_job(job):
+    async def track(step):
+        job["steps"].append(step)
+
+    job["status"] = "RUNNING"
     try:
-        result = await agent.run()
-        jobs[job_id]["status"] = "COMPLETED"
-        jobs[job_id]["result"] = result
+        agent = ScrapingAgent(goal=job["goal"], url=job["url"], on_step=track)
+        job["result"] = await asyncio.wait_for(agent.run(), timeout=90)
+        job["status"] = "COMPLETED"
+    except asyncio.CancelledError:
+        job.update(status="FAILED", error="Cancelled")
+        raise
     except Exception as e:
-        jobs[job_id]["status"] = "FAILED"
-        jobs[job_id]["error"] = str(e)
+        job.update(status="FAILED", error=type(e).__name__)
 
-@app.post("/scrape", response_model=ScrapeResponse)
+
+@app.post("/scrape", status_code=202)
 async def create_scrape_job(request: ScrapeRequest, background_tasks: BackgroundTasks):
-    job_id = str(uuid.uuid4())
-    jobs[job_id] = {
-        "id": job_id,
+    if not allowed(request.url):
+        raise HTTPException(422, "Choose an allowed HTTPS host")
+    if not os.getenv("GEMINI_API_KEY") or not os.getenv("GEMINI_MODEL"):
+        raise HTTPException(503, "Provider configuration missing")
+    if sum(j["status"] in ACTIVE for j in jobs.values()) >= 2:
+        raise HTTPException(429, "Busy")
+    if len(jobs) >= 100:
+        oldest = next(k for k, v in jobs.items() if v["status"] not in ACTIVE)
+        del jobs[oldest]
+    key = str(uuid4())
+    jobs[key] = {
+        "id": key,
         "status": "PENDING",
         "url": request.url,
         "goal": request.goal,
         "steps": [],
         "result": None,
-        "error": None
+        "error": None,
     }
-    
-    background_tasks.add_task(run_agent_job, job_id, request.url, request.goal)
-    
-    return {"job_id": job_id, "status": "PENDING"}
+    background_tasks.add_task(run_agent_job, jobs[key])
+    return {"job_id": key, "status": "PENDING"}
+
 
 @app.get("/status/{job_id}")
 async def get_job_status(job_id: str):
     if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-    
+        raise HTTPException(404, "Job not found")
     return jobs[job_id]
+
 
 @app.get("/jobs")
 async def list_jobs():
     return list(jobs.values())
 
+
 @app.delete("/jobs")
 async def clear_jobs():
+    if any(j["status"] in ACTIVE for j in jobs.values()):
+        raise HTTPException(409, "Active jobs")
     jobs.clear()
-    return {"message": "All jobs deleted"}
+    return {"message": "Jobs cleared"}
+
 
 @app.delete("/jobs/{job_id}")
 async def delete_job(job_id: str):
-    if job_id in jobs:
-        del jobs[job_id]
-        return {"message": f"Job {job_id} deleted"}
-    raise HTTPException(status_code=404, detail="Job not found")
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False, loop="none")
+    if (await get_job_status(job_id))["status"] in ACTIVE:
+        raise HTTPException(409, "Active job")
+    del jobs[job_id]
+    return {"message": "Job deleted"}
